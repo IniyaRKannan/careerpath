@@ -22,3 +22,6 @@ venv/
 # Personal resumes and local vector database
 data/sample_resumes/*
 data/vector_store/*
+backend/chroma_data/
+backend/uploads/
+

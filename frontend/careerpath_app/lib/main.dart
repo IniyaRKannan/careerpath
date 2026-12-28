@@ -1,6 +1,8 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'services/api_service.dart';
+
 void main() {
   runApp(const CareerPathApp());
 }
@@ -539,6 +541,53 @@ class _ResumeUploadPageState extends State<ResumeUploadPage> {
   int? _selectedFileSize;
   String? _errorMessage;
   bool _isPicking = false;
+  bool _isUploading = false;
+
+  Future<void> _uploadAndContinue() async {
+    final PlatformFile? selectedFile = _selectedFile;
+    if (selectedFile == null || _isUploading) return;
+
+    setState(() {
+      _isUploading = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final bytes = await selectedFile.readAsBytes();
+      final ResumeUploadDto uploaded = await ApiService.uploadResume(
+        filename: selectedFile.name,
+        bytes: bytes,
+      );
+      if (!mounted) return;
+
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (context) => CareerSelectionPage(
+            resumeFileName: uploaded.filename,
+            uploadedResume: uploaded,
+          ),
+        ),
+      );
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage =
+            'Could not upload resume to server at ${ApiService.baseUrl}. '
+            'Make sure the FastAPI backend is running.';
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isUploading = false;
+        });
+      }
+    }
+  }
 
   Future<void> _pickResumeFile() async {
     if (_isPicking) return;
@@ -876,19 +925,12 @@ class _ResumeUploadPageState extends State<ResumeUploadPage> {
                           Align(
                             alignment: Alignment.centerRight,
                             child: ElevatedButton(
-                              onPressed: selectedFile == null
+                              onPressed: (selectedFile == null || _isUploading)
                                   ? null
-                                  : () {
-                                      Navigator.of(context).push(
-                                        MaterialPageRoute<void>(
-                                          builder: (context) =>
-                                              CareerSelectionPage(
-                                            resumeFileName: selectedFile.name,
-                                          ),
-                                        ),
-                                      );
-                                    },
-                              child: const Text('Continue'),
+                                  : _uploadAndContinue,
+                              child: Text(
+                                _isUploading ? 'Uploading...' : 'Continue',
+                              ),
                             ),
                           ),
                         ],
@@ -974,27 +1016,65 @@ class _PageHeader extends StatelessWidget {
 
 class _CareerOption {
   const _CareerOption({
+    this.id,
     required this.title,
     required this.description,
     required this.icon,
   });
 
+  final String? id;
   final String title;
   final String description;
   final IconData icon;
 }
 
+IconData _iconForKey(String key) {
+  switch (key) {
+    case 'psychology':
+      return Icons.psychology_outlined;
+    case 'science':
+      return Icons.science_outlined;
+    case 'bar_chart':
+      return Icons.bar_chart_outlined;
+    case 'hub':
+      return Icons.hub_outlined;
+    case 'code':
+      return Icons.code_outlined;
+    case 'dns':
+      return Icons.dns_outlined;
+    case 'web':
+      return Icons.web_outlined;
+    case 'cloud':
+      return Icons.cloud_outlined;
+    case 'analytics':
+      return Icons.analytics_outlined;
+    case 'storage':
+      return Icons.storage_outlined;
+    case 'cloud_queue':
+      return Icons.cloud_queue_outlined;
+    case 'workspace_premium':
+      return Icons.workspace_premium_outlined;
+    default:
+      return Icons.work_outline;
+  }
+}
+
 class CareerSelectionPage extends StatefulWidget {
-  const CareerSelectionPage({super.key, required this.resumeFileName});
+  const CareerSelectionPage({
+    super.key,
+    required this.resumeFileName,
+    this.uploadedResume,
+  });
 
   final String resumeFileName;
+  final ResumeUploadDto? uploadedResume;
 
   @override
   State<CareerSelectionPage> createState() => _CareerSelectionPageState();
 }
 
 class _CareerSelectionPageState extends State<CareerSelectionPage> {
-  static const List<_CareerOption> _careers = [
+  static const List<_CareerOption> _defaultCareers = [
     _CareerOption(
       title: 'AI Engineer',
       description:
@@ -1054,8 +1134,37 @@ class _CareerSelectionPageState extends State<CareerSelectionPage> {
   ];
 
   final TextEditingController _searchController = TextEditingController();
+  List<_CareerOption> _careers = _defaultCareers;
   String _searchQuery = '';
   String? _selectedCareerTitle;
+  String? _selectedCareerId;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRoles();
+  }
+
+  Future<void> _loadRoles() async {
+    try {
+      final List<JobRoleDto> roles = await ApiService.fetchRoles();
+      if (!mounted || roles.isEmpty) return;
+      setState(() {
+        _careers = roles
+            .map(
+              (r) => _CareerOption(
+                id: r.id,
+                title: r.title,
+                description: r.description,
+                icon: _iconForKey(r.iconKey),
+              ),
+            )
+            .toList();
+      });
+    } catch (_) {
+      // Keep default seeded career list if backend is unreachable.
+    }
+  }
 
   @override
   void dispose() {
@@ -1272,6 +1381,7 @@ class _CareerSelectionPageState extends State<CareerSelectionPage> {
                                               setState(() {
                                                 _selectedCareerTitle =
                                                     career.title;
+                                                _selectedCareerId = career.id;
                                               });
                                             },
                                           ),
@@ -1294,8 +1404,11 @@ class _CareerSelectionPageState extends State<CareerSelectionPage> {
                                               ResumeAnalysisPage(
                                             selectedCareer:
                                                 _selectedCareerTitle!,
+                                            selectedRoleId: _selectedCareerId,
                                             resumeFileName:
                                                 widget.resumeFileName,
+                                            uploadedResume:
+                                                widget.uploadedResume,
                                           ),
                                         ),
                                       );
@@ -1410,17 +1523,28 @@ class _SkillCategory {
   final List<String> skills;
 }
 
-class ResumeAnalysisPage extends StatelessWidget {
+class ResumeAnalysisPage extends StatefulWidget {
   const ResumeAnalysisPage({
     super.key,
     required this.selectedCareer,
     required this.resumeFileName,
+    this.selectedRoleId,
+    this.uploadedResume,
+    this.analysis,
   });
 
   final String selectedCareer;
   final String resumeFileName;
+  final String? selectedRoleId;
+  final ResumeUploadDto? uploadedResume;
+  final AnalysisDto? analysis;
 
-  static const List<_SkillCategory> _skillCategories = [
+  @override
+  State<ResumeAnalysisPage> createState() => _ResumeAnalysisPageState();
+}
+
+class _ResumeAnalysisPageState extends State<ResumeAnalysisPage> {
+  static const List<_SkillCategory> _sampleSkillCategories = [
     _SkillCategory(
       name: 'Programming Languages',
       icon: Icons.code_outlined,
@@ -1443,8 +1567,121 @@ class ResumeAnalysisPage extends StatelessWidget {
     ),
   ];
 
+  AnalysisDto? _analysis;
+  bool _isAnalyzing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _analysis = widget.analysis;
+  }
+
+  List<_SkillCategory> get _effectiveCategories {
+    final liveCategories = _analysis?.skillCategories ??
+        widget.uploadedResume?.skillCategories;
+    if (liveCategories != null && liveCategories.isNotEmpty) {
+      return liveCategories
+          .map(
+            (c) => _SkillCategory(
+              name: c.name,
+              icon: _iconForKey(c.iconKey),
+              skills: c.skills,
+            ),
+          )
+          .toList();
+    }
+    return _sampleSkillCategories;
+  }
+
+  ResumeOverviewDto? get _effectiveOverview =>
+      _analysis?.overview ?? widget.uploadedResume?.overview;
+
+  Future<void> _runAnalysisAndNavigate() async {
+    if (_isAnalyzing) return;
+
+    if (_analysis != null) {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (context) => SkillGapAnalysisPage(
+            selectedCareer: widget.selectedCareer,
+            resumeFileName: widget.resumeFileName,
+            uploadedResume: widget.uploadedResume,
+            analysis: _analysis,
+          ),
+        ),
+      );
+      return;
+    }
+
+    final String? resumeId = widget.uploadedResume?.id;
+    if (resumeId == null || resumeId.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Please upload your resume first to run live analysis.'),
+          ),
+        );
+      return;
+    }
+
+    setState(() {
+      _isAnalyzing = true;
+    });
+
+    try {
+      final AnalysisDto result = await ApiService.analyzeResume(
+        resumeId: resumeId,
+        targetRole: widget.selectedCareer,
+        targetRoleId: widget.selectedRoleId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _analysis = result;
+      });
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (context) => SkillGapAnalysisPage(
+            selectedCareer: widget.selectedCareer,
+            resumeFileName: widget.resumeFileName,
+            uploadedResume: widget.uploadedResume,
+            analysis: result,
+          ),
+        ),
+      );
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(e.message)));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Could not reach ${ApiService.baseUrl} for skill gap analysis.',
+            ),
+          ),
+        );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isAnalyzing = false;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final ResumeOverviewDto? overview = _effectiveOverview;
+    final bool hasLiveData = overview != null;
+    final List<_SkillCategory> skillCategories = _effectiveCategories;
+    final String selectedCareer = widget.selectedCareer;
+    final String resumeFileName = widget.resumeFileName;
+
     return Scaffold(
       body: LayoutBuilder(
         builder: (context, constraints) {
@@ -1556,28 +1793,34 @@ class ResumeAnalysisPage extends StatelessWidget {
                                         ),
                                         SizedBox(
                                           width: itemWidth,
-                                          child: const _OverviewItem(
+                                          child: _OverviewItem(
                                             icon: Icons.school_outlined,
-                                            label: 'Education (Sample Data)',
-                                            value:
+                                            label: hasLiveData
+                                                ? 'Education'
+                                                : 'Education (Sample Data)',
+                                            value: overview?.education ??
                                                 'B.S. in Computer Science (2025)',
                                           ),
                                         ),
                                         SizedBox(
                                           width: itemWidth,
-                                          child: const _OverviewItem(
+                                          child: _OverviewItem(
                                             icon: Icons.work_outline,
-                                            label: 'Experience (Sample Data)',
-                                            value:
+                                            label: hasLiveData
+                                                ? 'Experience'
+                                                : 'Experience (Sample Data)',
+                                            value: overview?.experience ??
                                                 'Data & Software Intern — 6 months',
                                           ),
                                         ),
                                         SizedBox(
                                           width: itemWidth,
-                                          child: const _OverviewItem(
+                                          child: _OverviewItem(
                                             icon: Icons.folder_copy_outlined,
-                                            label: 'Projects (Sample Data)',
-                                            value:
+                                            label: hasLiveData
+                                                ? 'Projects'
+                                                : 'Projects (Sample Data)',
+                                            value: overview?.projects ??
                                                 '3 Academic & Personal Projects',
                                           ),
                                         ),
@@ -1609,7 +1852,7 @@ class ResumeAnalysisPage extends StatelessWidget {
                               return Wrap(
                                 spacing: spacing,
                                 runSpacing: spacing,
-                                children: _skillCategories
+                                children: skillCategories
                                     .map(
                                       (category) => SizedBox(
                                         width: cardWidth,
@@ -1632,23 +1875,21 @@ class ResumeAnalysisPage extends StatelessWidget {
                                 color: _AppColors.surfaceBorder,
                               ),
                             ),
-                            child: const Row(
+                            child: Row(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Icon(
+                                const Icon(
                                   Icons.info_outline,
                                   color: _AppColors.accentLight,
                                   size: 20,
                                 ),
-                                SizedBox(width: 12),
+                                const SizedBox(width: 12),
                                 Expanded(
                                   child: Text(
-                                    'Note: The overview details and extracted '
-                                    'skills shown above are sample data for '
-                                    'preview purposes. Actual resume parsing '
-                                    'and skill extraction will be connected to '
-                                    'the backend later.',
-                                    style: TextStyle(
+                                    hasLiveData
+                                        ? 'Extracted directly from your uploaded resume. Click below to run RAG skill-gap analysis against industry requirements.'
+                                        : 'Note: The overview details and extracted skills shown above are sample data for preview purposes. Actual resume parsing and skill extraction will be connected to the backend later.',
+                                    style: const TextStyle(
                                       color: _AppColors.mutedText,
                                       fontSize: 13.5,
                                       height: 1.5,
@@ -1661,18 +1902,14 @@ class ResumeAnalysisPage extends StatelessWidget {
                           const SizedBox(height: 36),
                           Center(
                             child: ElevatedButton.icon(
-                              onPressed: () {
-                                Navigator.of(context).push(
-                                  MaterialPageRoute<void>(
-                                    builder: (context) => SkillGapAnalysisPage(
-                                      selectedCareer: selectedCareer,
-                                      resumeFileName: resumeFileName,
-                                    ),
-                                  ),
-                                );
-                              },
+                              onPressed:
+                                  _isAnalyzing ? null : _runAnalysisAndNavigate,
                               icon: const Icon(Icons.analytics_outlined),
-                              label: const Text('View Skill Gap Analysis'),
+                              label: Text(
+                                _isAnalyzing
+                                    ? 'Analyzing Resume...'
+                                    : 'View Skill Gap Analysis',
+                              ),
                             ),
                           ),
                         ],
@@ -1847,10 +2084,14 @@ class SkillGapAnalysisPage extends StatefulWidget {
     super.key,
     required this.selectedCareer,
     required this.resumeFileName,
+    this.uploadedResume,
+    this.analysis,
   });
 
   final String selectedCareer;
   final String resumeFileName;
+  final ResumeUploadDto? uploadedResume;
+  final AnalysisDto? analysis;
 
   @override
   State<SkillGapAnalysisPage> createState() => _SkillGapAnalysisPageState();
@@ -1944,9 +2185,42 @@ class _SkillGapAnalysisPageState extends State<SkillGapAnalysisPage> {
 
   _SkillGapCategory _selectedFilter = _SkillGapCategory.all;
 
+  _SkillGapCategory _categoryFromString(String raw) {
+    switch (raw.toLowerCase()) {
+      case 'have':
+        return _SkillGapCategory.have;
+      case 'improve':
+        return _SkillGapCategory.improve;
+      default:
+        return _SkillGapCategory.missing;
+    }
+  }
+
+  List<_SkillGapItem> get _effectiveItems {
+    final live = widget.analysis?.skillItems;
+    if (live != null && live.isNotEmpty) {
+      return live
+          .map(
+            (i) => _SkillGapItem(
+              name: i.name,
+              category: _categoryFromString(i.category),
+              currentLevel: i.currentLevel,
+              requiredLevel: i.requiredLevel,
+              note: i.note,
+            ),
+          )
+          .toList();
+    }
+    return _items;
+  }
+
+  double get _effectiveMatchScore =>
+      widget.analysis?.matchScore ?? _sampleMatchScore;
+
   List<_SkillGapItem> _itemsFor(_SkillGapCategory category) {
-    if (category == _SkillGapCategory.all) return _items;
-    return _items.where((item) => item.category == category).toList();
+    final source = _effectiveItems;
+    if (category == _SkillGapCategory.all) return source;
+    return source.where((item) => item.category == category).toList();
   }
 
   @override
@@ -2009,7 +2283,7 @@ class _SkillGapAnalysisPageState extends State<SkillGapAnalysisPage> {
                           ),
                           const SizedBox(height: 32),
                           _SkillMatchOverviewCard(
-                            matchScore: _sampleMatchScore,
+                            matchScore: _effectiveMatchScore,
                             haveCount: haveSkills.length,
                             improveCount: improveSkills.length,
                             missingCount: missingSkills.length,
@@ -2179,23 +2453,21 @@ class _SkillGapAnalysisPageState extends State<SkillGapAnalysisPage> {
                                 color: _AppColors.surfaceBorder,
                               ),
                             ),
-                            child: const Row(
+                            child: Row(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Icon(
+                                const Icon(
                                   Icons.info_outline,
                                   color: _AppColors.accentLight,
                                   size: 20,
                                 ),
-                                SizedBox(width: 12),
+                                const SizedBox(width: 12),
                                 Expanded(
                                   child: Text(
-                                    'Illustrative Sample Data: Match scores, '
-                                    'proficiency levels, and missing skills '
-                                    'shown here are sample data for UI preview '
-                                    'and are not extracted from your actual '
-                                    'resume yet.',
-                                    style: TextStyle(
+                                    widget.analysis != null
+                                        ? 'Generated by CareerPath AI RAG pipeline from your uploaded resume and retrieved industry requirements.'
+                                        : 'Illustrative Sample Data: Match scores, proficiency levels, and missing skills shown here are sample data for UI preview and are not extracted from your actual resume yet.',
+                                    style: const TextStyle(
                                       color: _AppColors.mutedText,
                                       fontSize: 13.5,
                                       height: 1.5,
@@ -2214,6 +2486,8 @@ class _SkillGapAnalysisPageState extends State<SkillGapAnalysisPage> {
                                     builder: (context) => LearningRoadmapPage(
                                       selectedCareer: widget.selectedCareer,
                                       resumeFileName: widget.resumeFileName,
+                                      uploadedResume: widget.uploadedResume,
+                                      analysis: widget.analysis,
                                     ),
                                   ),
                                 );
@@ -2828,10 +3102,14 @@ class LearningRoadmapPage extends StatefulWidget {
     super.key,
     required this.selectedCareer,
     required this.resumeFileName,
+    this.uploadedResume,
+    this.analysis,
   });
 
   final String selectedCareer;
   final String resumeFileName;
+  final ResumeUploadDto? uploadedResume;
+  final AnalysisDto? analysis;
 
   @override
   State<LearningRoadmapPage> createState() => _LearningRoadmapPageState();
@@ -2840,9 +3118,55 @@ class LearningRoadmapPage extends StatefulWidget {
 class _LearningRoadmapPageState extends State<LearningRoadmapPage> {
   late final List<_RoadmapPhase> _phases;
 
+  _TopicStatus _topicStatusFromApi(String raw) {
+    switch (raw) {
+      case 'completed':
+        return _TopicStatus.completed;
+      case 'in_progress':
+        return _TopicStatus.inProgress;
+      default:
+        return _TopicStatus.notStarted;
+    }
+  }
+
+  String _apiStatusFromTopic(_TopicStatus status) {
+    switch (status) {
+      case _TopicStatus.completed:
+        return 'completed';
+      case _TopicStatus.inProgress:
+        return 'in_progress';
+      case _TopicStatus.notStarted:
+        return 'not_started';
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    final livePhases = widget.analysis?.roadmap.phases;
+    if (livePhases != null && livePhases.isNotEmpty) {
+      _phases = livePhases
+          .map(
+            (p) => _RoadmapPhase(
+              phaseNumber: p.phaseNumber,
+              title: p.title,
+              icon: _iconForKey(p.iconKey),
+              topics: p.milestones
+                  .map(
+                    (m) => _RoadmapTopic(
+                      id: m.id,
+                      title: m.title,
+                      description: m.description,
+                      estimatedDuration: m.estimatedDuration,
+                      status: _topicStatusFromApi(m.status),
+                    ),
+                  )
+                  .toList(),
+            ),
+          )
+          .toList();
+      return;
+    }
     _phases = [
       _RoadmapPhase(
         phaseNumber: 1,
@@ -3022,15 +3346,44 @@ class _LearningRoadmapPageState extends State<LearningRoadmapPage> {
     return null;
   }
 
+  Future<void> _persistTopicStatus(
+    _RoadmapTopic topic,
+    _TopicStatus previous,
+  ) async {
+    if (widget.analysis == null) return;
+    try {
+      await ApiService.updateMilestone(
+        milestoneId: topic.id,
+        status: _apiStatusFromTopic(topic.status),
+        isCompleted: topic.status == _TopicStatus.completed,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        topic.status = previous;
+      });
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Could not save milestone status to the server.'),
+          ),
+        );
+    }
+  }
+
   void _toggleTopicCompleted(_RoadmapTopic topic, bool? isChecked) {
+    final _TopicStatus previous = topic.status;
     setState(() {
       topic.status = (isChecked ?? false)
           ? _TopicStatus.completed
           : _TopicStatus.notStarted;
     });
+    _persistTopicStatus(topic, previous);
   }
 
   void _cycleTopicStatus(_RoadmapTopic topic) {
+    final _TopicStatus previous = topic.status;
     setState(() {
       switch (topic.status) {
         case _TopicStatus.notStarted:
@@ -3041,6 +3394,7 @@ class _LearningRoadmapPageState extends State<LearningRoadmapPage> {
           topic.status = _TopicStatus.notStarted;
       }
     });
+    _persistTopicStatus(topic, previous);
   }
 
   @override
@@ -3128,22 +3482,21 @@ class _LearningRoadmapPageState extends State<LearningRoadmapPage> {
                                 color: _AppColors.surfaceBorder,
                               ),
                             ),
-                            child: const Row(
+                            child: Row(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Icon(
+                                const Icon(
                                   Icons.info_outline,
                                   color: _AppColors.accentLight,
                                   size: 20,
                                 ),
-                                SizedBox(width: 12),
+                                const SizedBox(width: 12),
                                 Expanded(
                                   child: Text(
-                                    'Note: Learning topics and durations shown '
-                                    'here are illustrative sample estimates. '
-                                    'Personalized AI-generated roadmaps will '
-                                    'be connected to the backend later.',
-                                    style: TextStyle(
+                                    widget.analysis != null
+                                        ? 'Personalized roadmap milestones are saved to PostgreSQL. Check off or tap status badges to persist your progress.'
+                                        : 'Note: Learning topics and durations shown here are illustrative sample estimates. Personalized AI-generated roadmaps will be connected to the backend later.',
+                                    style: const TextStyle(
                                       color: _AppColors.mutedText,
                                       fontSize: 13.5,
                                       height: 1.5,
@@ -3206,6 +3559,8 @@ class _LearningRoadmapPageState extends State<LearningRoadmapPage> {
                                               widget.selectedCareer,
                                           resumeFileName:
                                               widget.resumeFileName,
+                                          uploadedResume: widget.uploadedResume,
+                                          analysis: widget.analysis,
                                         ),
                                       ),
                                     );
@@ -3652,18 +4007,104 @@ class _RoadmapTopicCard extends StatelessWidget {
   }
 }
 
-class DashboardPage extends StatelessWidget {
+class DashboardPage extends StatefulWidget {
   const DashboardPage({
     super.key,
     required this.selectedCareer,
     required this.resumeFileName,
+    this.uploadedResume,
+    this.analysis,
   });
 
   final String selectedCareer;
   final String resumeFileName;
+  final ResumeUploadDto? uploadedResume;
+  final AnalysisDto? analysis;
+
+  @override
+  State<DashboardPage> createState() => _DashboardPageState();
+}
+
+class _DashboardPageState extends State<DashboardPage> {
+  DashboardDto? _dashboard;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDashboard();
+  }
+
+  Future<void> _loadDashboard() async {
+    final String? roadmapId = widget.analysis?.roadmapId;
+    if (roadmapId == null || roadmapId.isEmpty) return;
+    try {
+      final DashboardDto data = await ApiService.getDashboard(roadmapId);
+      if (!mounted) return;
+      setState(() {
+        _dashboard = data;
+      });
+    } catch (_) {
+      // Fall back to in-memory analysis data if refresh fails.
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final AnalysisDto? analysis = widget.analysis;
+    final DashboardDto? dashboard = _dashboard;
+    final bool hasLive = analysis != null || dashboard != null;
+    final String selectedCareer = widget.selectedCareer;
+    final String resumeFileName = widget.resumeFileName;
+
+    final double skillMatch =
+        dashboard?.overallSkillMatch ?? analysis?.matchScore ?? 0.62;
+    final int skillMatchPct = (skillMatch * 100).round();
+
+    final List<String> matchedSkills = dashboard?.matchedSkills ??
+        analysis?.matchedSkills ??
+        const ['Python', 'Java', 'SQL', 'C++'];
+    final List<String> improveSkills = dashboard?.improveSkills ??
+        analysis?.improveSkills ??
+        const ['Statistics', 'Data Structures', 'Machine Learning'];
+    final List<String> missingSkills = dashboard?.missingSkills ??
+        analysis?.missingSkills ??
+        const ['Cloud Computing', 'Docker', 'Kubernetes', 'System Design'];
+
+    final int skillsIdentifiedCount = dashboard?.skillsIdentifiedCount ??
+        (hasLive ? matchedSkills.length + improveSkills.length : 7);
+    final int skillsToImproveCount = dashboard?.skillsToImproveCount ??
+        (hasLive ? improveSkills.length : 3);
+
+    final int completedTopics = dashboard?.completedTopics ??
+        analysis?.roadmap.completedCount ??
+        4;
+    final int totalTopics =
+        dashboard?.totalTopics ?? analysis?.roadmap.totalCount ?? 16;
+    final double roadmapProgress = dashboard?.roadmapCompletion ??
+        analysis?.roadmap.progress ??
+        0.25;
+    final int roadmapPct = (roadmapProgress * 100).round();
+    final int remainingTopics = (totalTopics - completedTopics).clamp(0, totalTopics);
+
+    final String currentPhaseText = dashboard?.currentPhase ??
+        analysis?.roadmap.currentPhase ??
+        'Phase 1 – Programming Foundations (Sample)';
+    final String nextRecommendedText = dashboard?.nextRecommendedTitle ??
+        analysis?.roadmap.nextRecommended?.title ??
+        (hasLive ? 'All topics completed!' : 'Data Structures and Algorithms');
+
+    final IndustryInsightsDto? insights =
+        dashboard?.industryInsights ?? analysis?.industryInsights;
+    final String inDemandText = insights != null && insights.inDemandSkills.isNotEmpty
+        ? insights.inDemandSkills.join(', ')
+        : 'Python, SQL, Cloud, System Design';
+    final String popularToolsText = insights != null && insights.popularTools.isNotEmpty
+        ? insights.popularTools.join(', ')
+        : 'Docker, Kubernetes, FastAPI, Git';
+    final String emergingTrendsText = insights != null && insights.emergingTrends.isNotEmpty
+        ? insights.emergingTrends.join(', ')
+        : 'RAG Pipelines, MLOps, AI Agents';
+
     return Scaffold(
       body: LayoutBuilder(
         builder: (context, constraints) {
@@ -3781,9 +4222,11 @@ class DashboardPage extends StatelessWidget {
                           const SizedBox(height: 28),
 
                           // 2. CAREER OVERVIEW
-                          const _SectionHeading(
+                          _SectionHeading(
                             title: 'Career Overview',
-                            subtitle: 'Illustrative sample summary metrics',
+                            subtitle: hasLive
+                                ? 'Live metrics from your analysis and roadmap'
+                                : 'Illustrative sample summary metrics',
                           ),
                           const SizedBox(height: 14),
                           LayoutBuilder(
@@ -3800,40 +4243,48 @@ class DashboardPage extends StatelessWidget {
                                 children: [
                                   SizedBox(
                                     width: cardWidth,
-                                    child: const _DashboardMetricCard(
+                                    child: _DashboardMetricCard(
                                       title: 'Overall Skill Match',
-                                      value: '62%',
-                                      subtitle: 'Sample Data',
+                                      value: '$skillMatchPct%',
+                                      subtitle: hasLive
+                                          ? 'RAG Match Score'
+                                          : 'Sample Data',
                                       icon: Icons.track_changes_outlined,
-                                      progress: 0.62,
+                                      progress: skillMatch,
                                     ),
                                   ),
                                   SizedBox(
                                     width: cardWidth,
-                                    child: const _DashboardMetricCard(
+                                    child: _DashboardMetricCard(
                                       title: 'Skills Identified',
-                                      value: '7',
-                                      subtitle: 'Sample Resume Skills',
+                                      value: '$skillsIdentifiedCount',
+                                      subtitle: hasLive
+                                          ? 'Resume Skills Matched'
+                                          : 'Sample Resume Skills',
                                       icon: Icons.check_circle_outline,
                                     ),
                                   ),
                                   SizedBox(
                                     width: cardWidth,
-                                    child: const _DashboardMetricCard(
+                                    child: _DashboardMetricCard(
                                       title: 'Skills to Improve',
-                                      value: '3',
-                                      subtitle: 'Sample Gap Areas',
+                                      value: '$skillsToImproveCount',
+                                      subtitle: hasLive
+                                          ? 'Priority Gap Areas'
+                                          : 'Sample Gap Areas',
                                       icon: Icons.trending_up_outlined,
                                     ),
                                   ),
                                   SizedBox(
                                     width: cardWidth,
-                                    child: const _DashboardMetricCard(
+                                    child: _DashboardMetricCard(
                                       title: 'Roadmap Completion',
-                                      value: '25%',
-                                      subtitle: '4 of 16 Topics (Sample)',
+                                      value: '$roadmapPct%',
+                                      subtitle: hasLive
+                                          ? '$completedTopics of $totalTopics Topics'
+                                          : '4 of 16 Topics (Sample)',
                                       icon: Icons.route_outlined,
-                                      progress: 0.25,
+                                      progress: roadmapProgress,
                                     ),
                                   ),
                                 ],
@@ -3843,10 +4294,11 @@ class DashboardPage extends StatelessWidget {
                           const SizedBox(height: 28),
 
                           // 3. SKILL ANALYSIS
-                          const _SectionHeading(
+                          _SectionHeading(
                             title: 'Skill Analysis',
-                            subtitle:
-                                'Sample breakdown against target role expectations',
+                            subtitle: hasLive
+                                ? 'Live breakdown against target role expectations'
+                                : 'Sample breakdown against target role expectations',
                           ),
                           const SizedBox(height: 14),
                           LayoutBuilder(
@@ -3863,38 +4315,29 @@ class DashboardPage extends StatelessWidget {
                                 children: [
                                   SizedBox(
                                     width: cardWidth,
-                                    child: const _DashboardSkillCategoryCard(
+                                    child: _DashboardSkillCategoryCard(
                                       title: 'Skills You Have',
                                       icon: Icons.check_circle_outline,
-                                      accentColor: Color(0xFF34D399),
-                                      skills: ['Python', 'Java', 'SQL', 'C++'],
+                                      accentColor: const Color(0xFF34D399),
+                                      skills: matchedSkills,
                                     ),
                                   ),
                                   SizedBox(
                                     width: cardWidth,
-                                    child: const _DashboardSkillCategoryCard(
+                                    child: _DashboardSkillCategoryCard(
                                       title: 'Skills to Improve',
                                       icon: Icons.trending_up_outlined,
-                                      accentColor: Color(0xFFFBBF24),
-                                      skills: [
-                                        'Statistics',
-                                        'Data Structures',
-                                        'Machine Learning',
-                                      ],
+                                      accentColor: const Color(0xFFFBBF24),
+                                      skills: improveSkills,
                                     ),
                                   ),
                                   SizedBox(
                                     width: cardWidth,
-                                    child: const _DashboardSkillCategoryCard(
+                                    child: _DashboardSkillCategoryCard(
                                       title: 'Missing Skills',
                                       icon: Icons.add_circle_outline,
-                                      accentColor: Color(0xFFF87171),
-                                      skills: [
-                                        'Cloud Computing',
-                                        'Docker',
-                                        'Kubernetes',
-                                        'System Design',
-                                      ],
+                                      accentColor: const Color(0xFFF87171),
+                                      skills: missingSkills,
                                     ),
                                   ),
                                 ],
@@ -3922,11 +4365,11 @@ class DashboardPage extends StatelessWidget {
                                   spacing: 16,
                                   runSpacing: 14,
                                   children: [
-                                    const Column(
+                                    Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       children: [
-                                        Text(
+                                        const Text(
                                           'Learning Roadmap',
                                           style: TextStyle(
                                             color: _AppColors.heading,
@@ -3934,10 +4377,10 @@ class DashboardPage extends StatelessWidget {
                                             fontWeight: FontWeight.w700,
                                           ),
                                         ),
-                                        SizedBox(height: 4),
+                                        const SizedBox(height: 4),
                                         Text(
-                                          'Current Phase: Phase 1 – Programming Foundations (Sample)',
-                                          style: TextStyle(
+                                          'Current Phase: $currentPhaseText',
+                                          style: const TextStyle(
                                             color: _AppColors.accentLight,
                                             fontSize: 14,
                                             fontWeight: FontWeight.w600,
@@ -3953,6 +4396,9 @@ class DashboardPage extends StatelessWidget {
                                                 LearningRoadmapPage(
                                               selectedCareer: selectedCareer,
                                               resumeFileName: resumeFileName,
+                                              uploadedResume:
+                                                  widget.uploadedResume,
+                                              analysis: widget.analysis,
                                             ),
                                           ),
                                         );
@@ -3967,11 +4413,12 @@ class DashboardPage extends StatelessWidget {
                                 const SizedBox(height: 18),
                                 ClipRRect(
                                   borderRadius: BorderRadius.circular(6),
-                                  child: const LinearProgressIndicator(
-                                    value: 0.25,
+                                  child: LinearProgressIndicator(
+                                    value: roadmapProgress,
                                     minHeight: 8,
                                     backgroundColor: _AppColors.background,
-                                    valueColor: AlwaysStoppedAnimation<Color>(
+                                    valueColor:
+                                        const AlwaysStoppedAnimation<Color>(
                                       _AppColors.accent,
                                     ),
                                   ),
@@ -3981,17 +4428,17 @@ class DashboardPage extends StatelessWidget {
                                   alignment: WrapAlignment.spaceBetween,
                                   spacing: 16,
                                   runSpacing: 8,
-                                  children: const [
+                                  children: [
                                     Text(
-                                      '4 topics completed • 12 remaining (25%)',
-                                      style: TextStyle(
+                                      '$completedTopics topics completed • $remainingTopics remaining ($roadmapPct%)',
+                                      style: const TextStyle(
                                         color: _AppColors.mutedText,
                                         fontSize: 13.5,
                                       ),
                                     ),
                                     Text(
-                                      'Next Recommended: Data Structures and Algorithms',
-                                      style: TextStyle(
+                                      'Next Recommended: $nextRecommendedText',
+                                      style: const TextStyle(
                                         color: _AppColors.heading,
                                         fontSize: 13.5,
                                         fontWeight: FontWeight.w600,
@@ -4043,9 +4490,11 @@ class DashboardPage extends StatelessWidget {
                                           color: _AppColors.surfaceBorder,
                                         ),
                                       ),
-                                      child: const Text(
-                                        'Sample Data • Not Live',
-                                        style: TextStyle(
+                                      child: Text(
+                                        hasLive
+                                            ? 'Live RAG Industry Insights'
+                                            : 'Sample Data • Not Live',
+                                        style: const TextStyle(
                                           color: _AppColors.mutedText,
                                           fontSize: 12,
                                           fontWeight: FontWeight.w500,
@@ -4070,29 +4519,26 @@ class DashboardPage extends StatelessWidget {
                                       children: [
                                         SizedBox(
                                           width: itemWidth,
-                                          child: const _OverviewItem(
+                                          child: _OverviewItem(
                                             icon: Icons.bolt_outlined,
                                             label: 'In-Demand Skills',
-                                            value:
-                                                'Python, SQL, Cloud, System Design',
+                                            value: inDemandText,
                                           ),
                                         ),
                                         SizedBox(
                                           width: itemWidth,
-                                          child: const _OverviewItem(
+                                          child: _OverviewItem(
                                             icon: Icons.build_outlined,
                                             label: 'Popular Tools & Tech',
-                                            value:
-                                                'Docker, Kubernetes, FastAPI, Git',
+                                            value: popularToolsText,
                                           ),
                                         ),
                                         SizedBox(
                                           width: itemWidth,
-                                          child: const _OverviewItem(
+                                          child: _OverviewItem(
                                             icon: Icons.auto_awesome_outlined,
                                             label: 'Emerging Trends',
-                                            value:
-                                                'RAG Pipelines, MLOps, AI Agents',
+                                            value: emergingTrendsText,
                                           ),
                                         ),
                                       ],
@@ -4136,6 +4582,9 @@ class DashboardPage extends StatelessWidget {
                                                 ResumeAnalysisPage(
                                               selectedCareer: selectedCareer,
                                               resumeFileName: resumeFileName,
+                                              uploadedResume:
+                                                  widget.uploadedResume,
+                                              analysis: widget.analysis,
                                             ),
                                           ),
                                         );
@@ -4156,6 +4605,9 @@ class DashboardPage extends StatelessWidget {
                                                 SkillGapAnalysisPage(
                                               selectedCareer: selectedCareer,
                                               resumeFileName: resumeFileName,
+                                              uploadedResume:
+                                                  widget.uploadedResume,
+                                              analysis: widget.analysis,
                                             ),
                                           ),
                                         );
@@ -4176,6 +4628,9 @@ class DashboardPage extends StatelessWidget {
                                                 LearningRoadmapPage(
                                               selectedCareer: selectedCareer,
                                               resumeFileName: resumeFileName,
+                                              uploadedResume:
+                                                  widget.uploadedResume,
+                                              analysis: widget.analysis,
                                             ),
                                           ),
                                         );
